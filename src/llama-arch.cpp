@@ -473,6 +473,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_DFLASH_TARGET_HIDDEN_SOURCE,              "%s.target_hidden_source"              },
     { LLM_KV_DFLASH_MTP_T1_INPUT_SLOT,                 "%s.mtp_t1_input_slot"                 },
     { LLM_KV_DFLASH_KNOWN_PREFIX_TOKENS,               "%s.known_prefix_tokens"               },
+    { LLM_KV_DFLASH_ROPE_INTERLEAVED,                  "%s.rope_interleaved"                  },
 
     { LLM_KV_LILICORR_HIDDEN_SIZE,       "lilicorr.hidden_size"      },
     { LLM_KV_LILICORR_CANDIDATE_TOPK,    "lilicorr.candidate_topk"   },

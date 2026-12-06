@@ -61,6 +61,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
             ml.get_key(LLM_KV_DFLASH_MTP_T1_RESIDUAL_RANK, hparams.dflash_mtp_t1_residual_rank, false);
             ml.get_key(LLM_KV_DFLASH_MTP_T1_INPUT_SLOT,   hparams.dflash_mtp_t1_input_slot,   false);
             ml.get_key(LLM_KV_DFLASH_KNOWN_PREFIX_TOKENS, hparams.dflash_known_prefix_tokens, false);
+            ml.get_key(LLM_KV_DFLASH_ROPE_INTERLEAVED, hparams.dflash_rope_interleaved, false);
             {
                 std::string mask_mode;
                 if (ml.get_key(LLM_KV_DFLASH_MASK_MODE, mask_mode, false) && mask_mode == "consecutive") {
@@ -366,7 +367,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
         return cur;
     }
 
-    return rope_type == GGML_ROPE_TYPE_MROPE
+    return (rope_type & GGML_ROPE_TYPE_MROPE) != 0
         ? ggml_rope_multi(ctx0, cur, pos, nullptr,
                 n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
                 ext_factor, attn_factor, beta_fast, beta_slow)

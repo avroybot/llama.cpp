@@ -319,6 +319,7 @@ struct llama_hparams {
     float    dflash_clip_mlp_output      = 0.0f;
     bool     dflash_mask_consecutive     = false; // mask+1..+n per masked slot
     bool     dflash_mtp_t1_residual      = false;
+    bool     dflash_rope_interleaved     = false;
     uint32_t dflash_mtp_t1_residual_rank = 0;
     uint32_t dflash_mtp_t1_input_slot    = 0;     // 0 = no T1 slot
     uint32_t dflash_known_prefix_tokens  = 0;

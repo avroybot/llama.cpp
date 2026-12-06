@@ -120,7 +120,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 // scored_start: block position of the first scored slot. DFlash2 scores 1..n-1 with
 // the anchor token as the first predecessor; DMTP scores 2..n-1 with the pre-known
 // MTP T1 token at slot 1 as the first predecessor.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, int64_t scored_start) {
+static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, int64_t scored_start, int64_t first_slot = -1) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -197,9 +197,10 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     if (block_size > scored_start) {
         // The first scored position alone: its predecessor is the pre-known token at
         // slot scored_start-1 (the anchor, or DMTP's T1), one id per sequence.
+        const int64_t anchor_slot = first_slot >= 0 ? first_slot : scored_start - 1;
         ggml_tensor * first_ids = ggml_cont_1d(ctx0,
                 ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0],
-                    (scored_start - 1) * tokens->nb[0]), n_blocks);
+                    anchor_slot * tokens->nb[0]), n_blocks);
         packed = ggml_concat(ctx0, packed, score_run(scored_start, 1, first_ids), 1);
     }
     if (block_size > scored_start + 1) {
@@ -243,11 +244,17 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
         build_logits(cur);
 
-        // with MTP state rows the selector scores slots 2..7 (the T1 row is proposed
-        // by the MTP head); without them (legacy-driver smoke) fall back to the
-        // DFlash2 anchor pattern so the packed lattice keeps its expected shape
-        build_dflash2_selector(*this, model, inp_tokens,
-                ubatch.embd_state ? hparams.dflash_mtp_t1_input_slot + 1 : 1);
+        // DMTP successor convention (matches the checkpoint's scored_query_slots
+        // [1..6]): hidden slot i predicts the token at slot i+1, so the scored
+        // queries are slots 1..7 with the T1 token (slot 1) as the first
+        // predecessor; the driver consumes rows 1..6 as the proposals for slots
+        // 2..7. Without MTP state rows (legacy-driver smoke) fall back to the
+        // DFlash2 anchor pattern so the packed lattice keeps its expected shape.
+        if (ubatch.embd_state) {
+            build_dflash2_selector(*this, model, inp_tokens, 1, 1);
+        } else {
+            build_dflash2_selector(*this, model, inp_tokens, 1);
+        }
         return;
     }
 

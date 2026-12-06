@@ -3997,9 +3997,10 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_DFLASH:
-            // drafts for M-RoPE targets carry rope sections and follow the target's temporal dim
+            // drafts for M-RoPE targets carry rope sections and follow the target's temporal dim;
+            // DMTP drafts trained with interleaved M-RoPE (dflash.rope_interleaved)
             if (const auto & s = model->hparams.rope_sections; s[0] || s[1] || s[2] || s[3]) {
-                return LLAMA_ROPE_TYPE_MROPE;
+                return model->hparams.dflash_rope_interleaved ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_MROPE;
             }
             // DSV4 and ML4 DSpark drafters use normal RoPE; legacy DFlash backbones are NeoX
             return model->hparams.dsv4_hc_mult > 0 || model->hparams.n_lora_kv > 0 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;

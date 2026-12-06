@@ -2710,15 +2710,20 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             auto & result = *dp.result;
             const int32_t qi = mtp_q_idx[seq_id];
 
+            // lattice row 0 is the placeholder. DMTP successor convention (matches the
+            // checkpoint's scored_query_slots [1..6]): row i holds the prediction of
+            // hidden slot i for the token at slot i+1, so rows 1..6 are the proposals
+            // for slots 2..7.
+            const int32_t scored_start = 1;
+            const int32_t n_scored     = block_size - 2;
+            int32_t predecessor = t1_pred[seq_id]; // unused for the first row (n_pred == 1)
             result.push_back(t1[seq_id]);
             if (dp.result_q && qi >= 0 && (size_t) qi < mtp_q_all.size()) {
                 dp.result_q->push_back(mtp_q_all[qi]);
             }
-
-            int32_t predecessor = t1_pred[seq_id];
             std::vector<float> probs(selector_top_k);
-            for (int32_t i = t1_slot + 1; i < block_size; ++i) {
-                const float * row = lattice + (size_t) (i_block_beg[seq_id] + i - t1_slot) * n_embd_dec;
+            for (int32_t i = scored_start; i < scored_start + n_scored; ++i) {
+                const float * row = lattice + (size_t) (i_block_beg[seq_id] + 1 + (i - scored_start)) * n_embd_dec;
                 const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
 
                 int32_t best = (int32_t) std::distance(scores,
