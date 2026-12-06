@@ -117,7 +117,10 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+// scored_start: block position of the first scored slot. DFlash2 scores 1..n-1 with
+// the anchor token as the first predecessor; DMTP scores 2..n-1 with the pre-known
+// MTP T1 token at slot 1 as the first predecessor.
+static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, int64_t scored_start) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -191,21 +194,32 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * packed = ggml_fill(ctx0,
             ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
 
-    if (block_size > 1) {
-        // Position 1 alone: its predecessor is the anchor token, one id per
-        // sequence rather than a candidate set.
-        ggml_tensor * anchor_ids = ggml_cont_1d(ctx0,
-                ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
+    if (block_size > scored_start) {
+        // The first scored position alone: its predecessor is the pre-known token at
+        // slot scored_start-1 (the anchor, or DMTP's T1), one id per sequence.
+        ggml_tensor * first_ids = ggml_cont_1d(ctx0,
+                ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0],
+                    (scored_start - 1) * tokens->nb[0]), n_blocks);
+        packed = ggml_concat(ctx0, packed, score_run(scored_start, 1, first_ids), 1);
     }
-    if (block_size > 2) {
+    if (block_size > scored_start + 1) {
+        // the remaining positions chain through the previous position's candidates
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
-                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
-                top_k * (block_size - 2) * n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - scored_start - 1, n_blocks,
+                        cand_blk->nb[1], cand_blk->nb[2], scored_start * cand_blk->nb[1])),
+                top_k * (block_size - scored_start - 1) * n_blocks);
+        packed = ggml_concat(ctx0, packed, score_run(scored_start + 1, block_size - scored_start - 1, prev_ids), 1);
     }
 
+    // the leading placeholder row plus one scored row per block position from
+    // scored_start on: block_size rows for DFlash2, block_size-1 for DMTP. Pad the
+    // DMTP shape back to block_size*n_blocks rows so the generic h_nextn host read
+    // stays in bounds; the DMTP driver maps rows 1..block_size-scored_start to the
+    // slots scored_start..block_size-1.
+    packed = ggml_reshape_2d(ctx0, packed, n_embd, (1 + block_size - scored_start) * n_blocks);
+    if (scored_start > 1) {
+        packed = ggml_pad(ctx0, packed, 0, (scored_start - 1) * n_blocks, 0, 0);
+    }
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
@@ -219,10 +233,28 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
         return;
     }
 
+    if (hparams.dflash_hc_count > 0) {
+        // DMTP: qwen4exp-style hyper-connections + attention output gate + MTP T1
+        // residual; the selector scores slots 2..7 with the T1 token as its first
+        // predecessor instead of the anchor pattern.
+        GGML_ASSERT(hparams.dflash_mtp_t1_input_slot > 0 && "DMTP requires a T1 input slot");
+        ggml_tensor * inp_tokens = build_inp_tokens_dmtp();
+        ggml_tensor * cur        = build_layers_dmtp(inp_tokens);
+
+        build_logits(cur);
+
+        // with MTP state rows the selector scores slots 2..7 (the T1 row is proposed
+        // by the MTP head); without them (legacy-driver smoke) fall back to the
+        // DFlash2 anchor pattern so the packed lattice keeps its expected shape
+        build_dflash2_selector(*this, model, inp_tokens,
+                ubatch.embd_state ? hparams.dflash_mtp_t1_input_slot + 1 : 1);
+        return;
+    }
+
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
     build_logits(cur);
 
-    build_dflash2_selector(*this, model, inp_tokens);
+    build_dflash2_selector(*this, model, inp_tokens, 1);
 }

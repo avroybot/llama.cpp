@@ -231,7 +231,15 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
         return;
     }
 
-    GGML_ASSERT(ubatch->embd_state && "this graph requires a state embedding, see llama_batch_ext_set_embd_state()");
+    if (!ubatch->embd_state) {
+        GGML_ASSERT(h_optional && "this graph requires a state embedding, see llama_batch_ext_set_embd_state()");
+        GGML_ASSERT(n_embd_state == h->ne[0]);
+
+        // no state for this batch: feed zeros so the graph's state branch is a no-op
+        std::vector<float> zeros((size_t) n_tokens*n_embd_state, 0.0f);
+        ggml_backend_tensor_set(h, zeros.data(), 0, n_tokens*n_embd_state*ggml_element_size(h));
+        return;
+    }
     GGML_ASSERT(n_embd_state == h->ne[0]);
 
     ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd_state*ggml_element_size(h));

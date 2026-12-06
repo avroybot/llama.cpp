@@ -1287,6 +1287,10 @@ size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const ll
         // Inkling2 DSpark rnn head: f_rnn on the anchor row, [uniform | 1/temp] on the draft rows
         return hparams.n_embd;
     }
+    if (hparams.dflash_mtp_t1_residual) {
+        // DMTP draft: per-token 2048-wide MTP state rows conditioning the T1 embedding
+        return hparams.n_embd;
+    }
     return 0;
 }
 

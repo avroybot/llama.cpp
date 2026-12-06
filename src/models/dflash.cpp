@@ -618,6 +618,252 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
+// DMTP: token ids plus per-token MTP state rows (zeros except the T1 slot) so the
+// graph can add the frozen low-rank T1 residual. Without a state batch (e.g. the
+// legacy DFlash2 driver driving the graph as a smoke test) the residual is skipped.
+ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens_dmtp() {
+    auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, hparams.dflash_mtp_t1_residual ? n_embd : 0);
+
+    ggml_tensor * inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp_tokens);
+    res->t_inp_tokens = inp_tokens;
+    inp->tokens = inp_tokens;
+
+    if (hparams.dflash_mtp_t1_residual) {
+        // the state is optional: batches without MTP rows (e.g. the legacy dflash2
+        // driver used as a smoke test) read zeros and add a zero T1 residual
+        inp->h = build_inp_embd_state(inp.get(), n_embd);
+        inp->h_optional = true;
+        inp_mtp_h = inp->h;
+    }
+
+    res->add_input(std::move(inp));
+
+    return inp_tokens;
+}
+
+// DMTP hyper-connections: qwen4exp-style gated residual streams in place of layer
+// norms (see qwen4exp build_hc_mix / build_hc_combine; the fused DSV4 ops are unused
+// here). mix returns the [n_embd, n_tokens] attention/MLP input and, when the layer
+// has an inject weight, the [hc, n_tokens] scatter weights for the combine.
+static ggml_tensor * dmtp_hc_mix(
+        llm_graph_context & g,
+        ggml_tensor *  x,
+        ggml_tensor *  w_norm,
+        ggml_tensor *  w_down,
+        ggml_tensor *  w_up,
+        ggml_tensor *  w_inject,
+        int            il,
+        ggml_tensor ** inject_out) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t hc     = g.hparams.dflash_hc_count;
+    const int64_t hc_dim = hc * g.n_embd;
+    const int64_t nt     = x->ne[2];
+
+    // per-stream RMSNorm with the converter-folded (1 + w) gamma
+    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, g.hparams.f_norm_rms_eps), w_norm);
+    xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+    g.cb(xn, "hc_norm", il);
+
+    ggml_tensor * lo = ggml_scale(ctx0, g.build_lora_mm(w_down, xn), 1.0f/(float) hc);
+    lo = ggml_silu(ctx0, lo);
+    ggml_tensor * gate = g.build_lora_mm(w_up, lo);
+    g.cb(gate, "hc_gate", il);
+
+    ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
+    gated = ggml_reshape_3d(ctx0, gated, g.n_embd, hc, nt);
+
+    // mean over the streams
+    ggml_tensor * mixed = ggml_cont(ctx0, ggml_view_2d(ctx0, gated, g.n_embd, nt,
+            ggml_row_size(gated->type, g.n_embd)*hc, 0));
+    for (int64_t c = 1; c < hc; ++c) {
+        mixed = ggml_add(ctx0, mixed, ggml_view_2d(ctx0, gated, g.n_embd, nt,
+                ggml_row_size(gated->type, g.n_embd)*hc, ggml_row_size(gated->type, g.n_embd)*c));
+    }
+    mixed = ggml_scale(ctx0, mixed, 1.0f/(float) hc);
+    g.cb(mixed, "hc_mixed", il);
+
+    if (inject_out) {
+        if (w_inject) {
+            *inject_out = ggml_scale(ctx0, g.build_lora_mm(w_inject, xn), 1.0f/(float) hc);
+            g.cb(*inject_out, "hc_inject", il);
+        } else {
+            *inject_out = nullptr;
+        }
+    }
+    return mixed;
+}
+
+// residual + 2*sigmoid(inject) * block_out, scattered over the hc streams
+static ggml_tensor * dmtp_hc_combine(
+        llm_graph_context & g,
+        ggml_tensor * residual,
+        ggml_tensor * block_out,
+        ggml_tensor * inject,
+        int           il) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t hc = g.hparams.dflash_hc_count;
+    const int64_t nt = residual->ne[2];
+
+    // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
+    ggml_tensor * w = ggml_scale(ctx0, ggml_sigmoid(ctx0, inject), 2.0f);
+    w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
+
+    ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, g.n_embd, 1, nt);
+    b = ggml_repeat_4d(ctx0, b, g.n_embd, hc, nt, 1);
+
+    ggml_tensor * cur = ggml_add(ctx0, residual, ggml_mul(ctx0, b, w));
+    g.cb(cur, "hc_combine", il);
+
+    return cur;
+}
+
+// DMTP forward: hc streams replace the layer norms, attention gains a sigmoid output
+// gate, and the frozen low-rank MTP residual conditions the T1 embedding (slot
+// dflash_mtp_t1_input_slot; the state rows are zero elsewhere).
+ggml_tensor * llama_model_dflash::graph_base::build_layers_dmtp(ggml_tensor * inp_tokens) {
+    const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
+    const int64_t hc = hparams.dflash_hc_count;
+
+    GGML_ASSERT(hc > 0);
+    GGML_ASSERT(!model.tok_norm && "DMTP has no token norm");
+
+    ggml_tensor * inpL = ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+    if (hparams.f_embedding_scale != 0.0f) {
+        inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
+    }
+
+    // emb[T1] += mtp_prefix_up(mtp_prefix_down(rms_norm(h_MTP))) - no activation
+    if (inp_mtp_h && model.mtp_prefix_norm && model.mtp_prefix_down && model.mtp_prefix_up) {
+        ggml_tensor * h_norm = build_norm(inp_mtp_h, model.mtp_prefix_norm, nullptr, LLM_NORM_RMS, -1);
+        ggml_tensor * t1_res = build_lora_mm(model.mtp_prefix_down, h_norm);
+        t1_res = build_lora_mm(model.mtp_prefix_up, t1_res);
+        inpL = ggml_add(ctx0, inpL, t1_res);
+        cb(inpL, "inp_embd_t1", -1);
+    }
+
+    // the hc streams start as identical copies of the (conditioned) embedding
+    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+    cb(res_hc, "hc_inp", -1);
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+
+        // attention sublayer
+        ggml_tensor * inject = nullptr;
+        ggml_tensor * cur = dmtp_hc_mix(*this, res_hc, layer.hc_attn_norm, layer.hc_attn_down,
+                layer.hc_attn_up, layer.hc_attn_inject, il, &inject);
+        cb(cur, "attn_mix", il);
+
+        ggml_tensor * attn_dynamic = nullptr;
+        if (layer.dflash_attn_conv_proj) {
+            attn_dynamic = build_lora_mm(layer.dflash_attn_conv_proj, cur);
+            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 0);
+            cb(cur, "attn_conv_in", il);
+        }
+
+        // the sigmoid output gate reads the attention input (post-conv)
+        ggml_tensor * attn_in = cur;
+
+        ggml_tensor * Qcur = build_lora_mm(layer.wq, cur);
+        ggml_tensor * Kcur = build_lora_mm(layer.wk, cur);
+        const bool shared_kv = layer.wv == nullptr;
+        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, cur);
+
+        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+        Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        if (shared_kv) {
+            Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+        }
+
+        Qcur = build_rope(Qcur, inp_pos, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
+        cb(Qcur, "Qcur", il);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+
+        // cache-aware, non-causal attention; wo is applied after the output gate
+        ggml_tensor * attn_out = use_iswa
+            ? build_attn(inp_attn_iswa, nullptr, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
+            : build_attn(inp_attn,      nullptr, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+
+        if (layer.attn_output_gate) {
+            ggml_tensor * gate = build_lora_mm(layer.attn_output_gate, attn_in);
+            attn_out = ggml_mul(ctx0, attn_out, ggml_sigmoid(ctx0, gate));
+            cb(attn_out, "attn_gated", il);
+        }
+
+        cur = build_lora_mm(layer.wo, attn_out);
+
+        if (hparams.f_attn_value_scale != 0.0f) {
+            cur = ggml_scale(ctx0, cur, hparams.f_attn_value_scale);
+        }
+        if (attn_dynamic) {
+            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1);
+            cb(cur, "attn_conv_out", il);
+        }
+        if (layer.attn_post_norm) {
+            cur = build_norm(cur, layer.attn_post_norm, NULL, LLM_NORM_RMS, il);
+        }
+
+        res_hc = dmtp_hc_combine(*this, res_hc, cur, inject, il);
+        cb(res_hc, "hc_res_attn", il);
+
+        // MLP sublayer
+        ggml_tensor * inject_mlp = nullptr;
+        cur = dmtp_hc_mix(*this, res_hc, layer.hc_ffn_norm, layer.hc_ffn_down,
+                layer.hc_ffn_up, layer.hc_ffn_inject, il, &inject_mlp);
+        cb(cur, "ffn_mix", il);
+
+        ggml_tensor * ffn_dynamic = nullptr;
+        if (layer.dflash_ffn_conv_proj) {
+            ffn_dynamic = build_lora_mm(layer.dflash_ffn_conv_proj, cur);
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 0);
+            cb(cur, "ffn_conv_in", il);
+        }
+
+        cur = build_ffn(cur,
+                layer.ffn_up,   NULL,
+                layer.ffn_gate, NULL,
+                layer.ffn_down, NULL,
+                NULL,
+                hparams.llm_ffn_op, LLM_FFN_PAR, il);
+        cb(cur, "ffn_out", il);
+
+        if (ffn_dynamic) {
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1);
+            cb(cur, "ffn_conv_out", il);
+        }
+
+        // the draft clips its MLP outputs (activation_clipping)
+        if (hparams.dflash_clip_mlp_output > 0.0f) {
+            cur = ggml_clamp(ctx0, cur, -hparams.dflash_clip_mlp_output, hparams.dflash_clip_mlp_output);
+            cb(cur, "ffn_clipped", il);
+        }
+
+        if (layer.ffn_post_norm) {
+            cur = build_norm(cur, layer.ffn_post_norm, NULL, LLM_NORM_RMS, il);
+        }
+
+        res_hc = dmtp_hc_combine(*this, res_hc, cur, inject_mlp, il);
+        cb(res_hc, "hc_res_mlp", il);
+    }
+
+    // final mixer without combine: the mean of the gated streams feeds the logits
+    ggml_tensor * cur = dmtp_hc_mix(*this, res_hc, model.hc_head_norm, model.hc_head_down,
+            model.hc_head_up, nullptr, -1, nullptr);
+    cb(cur, "result_norm", -1);
+
+    res->t_embd = cur;
+
+    return cur;
+}
+
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
