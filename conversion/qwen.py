@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from pathlib import Path
 from typing import Any, Callable, Iterable, TYPE_CHECKING
@@ -893,6 +894,10 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
+        dflash_config = self.hparams.get("dflash_config", {})
+        self._is_dmtp = bool(dflash_config.get("use_hc")) or bool(dflash_config.get("mtp_t1_residual"))
+        if self._is_dmtp:
+            logger.info("DFlash: detected DMTP draft (hyper-connections + MTP T1 residual)")
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
@@ -907,6 +912,13 @@ class DFlashModel(Qwen3Model):
                     self._target_n_visits += (loop["num_passes"] - 1) * (loop["core_end"] - loop["core_start"])
 
     def set_vocab(self):
+        # DMTP checkpoints often ship without tokenizer files; copy the tokenizer
+        # metadata from the target GGUF instead (it is identical to the draft's).
+        donor = os.environ.get("DMTP_TOKENIZER_GGUF")
+        if self._is_dmtp and donor:
+            self._set_vocab_from_gguf(Path(donor))
+            return
+
         if self.target_model_dir is None:
             raise ValueError(
                 "DFlash draft model requires --target-model-dir to be specified. "
@@ -933,6 +945,33 @@ class DFlashModel(Qwen3Model):
 
         self.dir_model = original_dir
 
+        mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
+        if mask_token_id is not None:
+            self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def _set_vocab_from_gguf(self, donor_path: Path) -> None:
+        logger.info(f"DFlash: copying tokenizer metadata from {donor_path}")
+        reader = gguf.GGUFReader(donor_path)
+        for key, field in reader.fields.items():
+            if not key.startswith("tokenizer."):
+                continue
+            # the draft owns its mask token; never inherit the donor's
+            if key == "tokenizer.ggml.mask_token_id":
+                continue
+            val = field.contents()
+            vtype = field.types[0]
+            if vtype == gguf.GGUFValueType.ARRAY:
+                self.gguf_writer.add_array(key, val)
+            elif vtype == gguf.GGUFValueType.STRING:
+                self.gguf_writer.add_string(key, val)
+            elif vtype == gguf.GGUFValueType.BOOL:
+                self.gguf_writer.add_bool(key, bool(val))
+            elif vtype == gguf.GGUFValueType.UINT32:
+                self.gguf_writer.add_uint32(key, int(val))
+            elif vtype == gguf.GGUFValueType.INT32:
+                self.gguf_writer.add_int32(key, int(val))
+            else:
+                raise ValueError(f"unsupported tokenizer field type {vtype} for {key}")
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
@@ -988,7 +1027,10 @@ class DFlashModel(Qwen3Model):
             # Inkling ids count loop visits, the last one is the final norm output
             if self._target_is_inkling2 and target_layer_ids[-1] != self._target_n_visits:
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
-            extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
+            # DMTP post_next_hc_mix ids are checkpoint ids: id=i means "HC mix output
+            # feeding layer i+1" and the last id means the final norm. They must NOT
+            # be shifted by +1 (that shift belongs to the raw-mean capture path).
+            extract_layer_ids = target_layer_ids if (self._target_is_inkling2 or self._is_dmtp) else [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
@@ -1006,11 +1048,39 @@ class DFlashModel(Qwen3Model):
         if causal is not None:
             self.gguf_writer.add_causal_attention(bool(causal))
 
-        # M-RoPE target: the draft ropes on the temporal dim only, so write
-        # degenerate sections [n_rot/2, 0, 0, 0]
+        # M-RoPE target: the draft ropes on the temporal dim only.
+        # DMTP uses partial rotary (n_rot = head_dim * partial_rotary_factor), so the
+        # sections must sum to n_rot/2, not head_dim/2. Keep the target's real
+        # [11,11,10,0] split (text-only positions make MROPE/IMROPE equivalent).
         if self._target_uses_mrope():
             head_dim = self.hparams.get("head_dim") or self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
-            self.gguf_writer.add_rope_dimension_sections([head_dim // 2, 0, 0, 0])
+            n_rot = int(head_dim * self.rope_parameters.get("partial_rotary_factor", 1.0))
+            if self._is_dmtp:
+                sections = list(dflash_config.get("mrope_section") or [n_rot // 2])
+                sections += [0] * (4 - len(sections))
+                if sum(sections) != n_rot // 2:
+                    raise ValueError(f"DMTP: mrope_section {sections} must sum to n_rot/2 = {n_rot // 2}")
+                self.gguf_writer.add_rope_dimension_sections(sections)
+            else:
+                self.gguf_writer.add_rope_dimension_sections([head_dim // 2, 0, 0, 0])
+
+        if self._is_dmtp:
+            # DMTP-specific metadata consumed by the draft loader/graph/driver.
+            # Do NOT emit the DSV4 hyper_connection.count key: that would route the
+            # draft through load_hparams_dsv4, which expects DeepSeek-V4 fields.
+            self.gguf_writer.add_uint32("dflash.hc_count", int(dflash_config.get("hc_count", 0)))
+            self.gguf_writer.add_uint32("dflash.hc_low_rank", int(dflash_config.get("hc_lowrank", 0)))
+            self.gguf_writer.add_bool("dflash.hc_per_layer_combine", True)
+            self.gguf_writer.add_bool("dflash.attn_output_gate", bool(dflash_config.get("use_attn_output_gate", False)))
+            if (clip := dflash_config.get("clip_mlp_output")) is not None:
+                self.gguf_writer.add_float32("dflash.clip_mlp_output", float(clip))
+            self.gguf_writer.add_string("dflash.mask_mode", str(dflash_config.get("mask_mode", "consecutive")))
+            self.gguf_writer.add_bool("dflash.mtp_t1_residual", bool(dflash_config.get("mtp_t1_residual", False)))
+            self.gguf_writer.add_uint32("dflash.mtp_t1_residual_rank", int(dflash_config.get("mtp_t1_residual_rank", 0)))
+            self.gguf_writer.add_string("dflash.mtp_t1_residual_type", str(dflash_config.get("mtp_t1_residual_type", "frozen_t1_lowrank_rmsnorm")))
+            self.gguf_writer.add_string("dflash.target_hidden_source", str(dflash_config.get("target_hidden_source", "post_next_hc_mix")))
+            self.gguf_writer.add_uint32("dflash.mtp_t1_input_slot", int(dflash_config.get("mtp_t1_input_slot", 1)))
+            self.gguf_writer.add_uint32("dflash.known_prefix_tokens", int(dflash_config.get("known_prefix_tokens", 2)))
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         yield from super().generate_extra_tensors()
@@ -1106,6 +1176,17 @@ class DFlashModel(Qwen3Model):
             head_dim = self.hparams["head_dim"]
             shape = data_torch.shape
             data_torch = data_torch.reshape(-1, head_dim // 2, 2, *shape[1:]).transpose(1, 2).reshape(shape)
+
+        # DMTP: Gemma-style zero-centered gammas (config zero_centered_gamma).
+        # The T1-residual conditioner norm is explicitly NOT zero-centered
+        # (mtp_t1_residual_norm_zero_centered_gamma = false), so it stays untouched.
+        if self._is_dmtp and name.endswith((
+            "self_attn.q_norm.weight",
+            "self_attn.k_norm.weight",
+            "hidden_norm.weight",
+            "hc_norm.weight",
+        )):
+            data_torch = data_torch + 1
 
         if name in (
             "model.candidate_selector.predecessor_codebook",

@@ -1568,6 +1568,10 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_ATTN_K_CTX      = auto()  # per-layer context K projection
     DFLASH_ATTN_V_CTX      = auto()  # per-layer context V projection
     DFLASH_ATTN_K_CTX_NORM = auto()
+    DFLASH_ATTN_OUTPUT_GATE = auto()  # DMTP: sigmoid attention output gate (before o_proj)
+    MTP_PREFIX_NORM         = auto()  # DMTP: T1 residual conditioner (frozen_t1_lowrank_rmsnorm)
+    MTP_PREFIX_DOWN         = auto()
+    MTP_PREFIX_UP           = auto()
     LILICORR_TOKEN_PROJ           = auto()
     LILICORR_PASS_HIDDEN_PROJ     = auto()
     LILICORR_SLOT_EMBD            = auto()
@@ -2641,6 +2645,10 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLASH_ATTN_K_CTX:         "blk.{bid}.attn_k_ctx",
     MODEL_TENSOR.DFLASH_ATTN_V_CTX:         "blk.{bid}.attn_v_ctx",
     MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM:    "blk.{bid}.attn_k_ctx_norm",
+    MODEL_TENSOR.DFLASH_ATTN_OUTPUT_GATE:   "blk.{bid}.attn_output_gate",  # DMTP
+    MODEL_TENSOR.MTP_PREFIX_NORM:           "mtp_prefix_norm",             # DMTP T1 residual conditioner
+    MODEL_TENSOR.MTP_PREFIX_DOWN:           "mtp_prefix_down",
+    MODEL_TENSOR.MTP_PREFIX_UP:             "mtp_prefix_up",
     MODEL_TENSOR.LILICORR_TOKEN_PROJ:                   "lilicorr.token_proj",
     MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ:             "lilicorr.pass_hidden_proj",
     MODEL_TENSOR.LILICORR_SLOT_EMBD:                    "lilicorr.slot_embedding",
@@ -6695,6 +6703,22 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.HC_HEAD_FN,
         MODEL_TENSOR.HC_HEAD_BASE,
         MODEL_TENSOR.HC_HEAD_SCALE,
+        # DMTP: qwen4exp-style gated-residual hyper-connections
+        MODEL_TENSOR.HC_ATTN_NORM,
+        MODEL_TENSOR.HC_ATTN_DOWN,
+        MODEL_TENSOR.HC_ATTN_UP,
+        MODEL_TENSOR.HC_ATTN_INJECT,
+        MODEL_TENSOR.HC_FFN_NORM,
+        MODEL_TENSOR.HC_FFN_DOWN,
+        MODEL_TENSOR.HC_FFN_UP,
+        MODEL_TENSOR.HC_FFN_INJECT,
+        MODEL_TENSOR.HC_HEAD_NORM,
+        MODEL_TENSOR.HC_HEAD_DOWN,
+        MODEL_TENSOR.HC_HEAD_UP,
+        MODEL_TENSOR.DFLASH_ATTN_OUTPUT_GATE,
+        MODEL_TENSOR.MTP_PREFIX_NORM,
+        MODEL_TENSOR.MTP_PREFIX_DOWN,
+        MODEL_TENSOR.MTP_PREFIX_UP,
         MODEL_TENSOR.FFN_NORM,
         MODEL_TENSOR.FFN_GATE,
         MODEL_TENSOR.FFN_DOWN,

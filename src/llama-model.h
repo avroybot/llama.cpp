@@ -618,6 +618,7 @@ struct llama_layer {
     struct ggml_tensor * hc_attn_down   = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
+    struct ggml_tensor * attn_output_gate = nullptr; // DMTP: sigmoid gate before o_proj
     struct ggml_tensor * hc_ffn_norm    = nullptr;
     struct ggml_tensor * hc_ffn_down    = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
@@ -926,6 +927,12 @@ struct llama_model {
     // eagle3 / dflash feature fusion layer
     struct ggml_tensor * fc   = nullptr;
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
+
+    // DMTP: frozen_t1_lowrank_rmsnorm T1 residual conditioner
+    // emb[T1] += mtp_prefix_up(mtp_prefix_down(rms_norm(h_mtp)))  (no activation)
+    struct ggml_tensor * mtp_prefix_norm = nullptr;
+    struct ggml_tensor * mtp_prefix_down = nullptr;
+    struct ggml_tensor * mtp_prefix_up   = nullptr;
 
     // dspark
     struct ggml_tensor * dspark_markov_w1   = nullptr;

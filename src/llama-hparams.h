@@ -309,6 +309,20 @@ struct llama_hparams {
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
+
+    // DMTP (DFlash2 + qwen4exp-style hyper-connections + MTP T1 residual)
+    // note: deliberately not dsv4_hc_mult, which routes through load_hparams_dsv4
+    uint32_t dflash_hc_count             = 0;
+    uint32_t dflash_hc_low_rank          = 0;
+    bool     dflash_hc_per_layer_combine = false;
+    bool     dflash_attn_output_gate     = false;
+    float    dflash_clip_mlp_output      = 0.0f;
+    bool     dflash_mask_consecutive     = false; // mask+1..+n per masked slot
+    bool     dflash_mtp_t1_residual      = false;
+    uint32_t dflash_mtp_t1_residual_rank = 0;
+    uint32_t dflash_mtp_t1_input_slot    = 0;     // 0 = no T1 slot
+    uint32_t dflash_known_prefix_tokens  = 0;
+    bool     dflash_post_next_hc_mix     = false; // target_hidden_source == post_next_hc_mix
     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;

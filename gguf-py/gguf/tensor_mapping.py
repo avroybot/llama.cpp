@@ -1916,6 +1916,22 @@ class TensorNameMap:
         MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN: (
             "model.candidate_selector.hidden_projection",
         ),
+
+        # DMTP: sigmoid attention output gate applied before o_proj
+        MODEL_TENSOR.DFLASH_ATTN_OUTPUT_GATE: (
+            "model.layers.{bid}.self_attn.output_gate_proj",
+        ),
+
+        # DMTP: frozen_t1_lowrank_rmsnorm T1 residual conditioner (no SiLU)
+        MODEL_TENSOR.MTP_PREFIX_NORM: (
+            "model.mtp_prefix_conditioner.norm",
+        ),
+        MODEL_TENSOR.MTP_PREFIX_DOWN: (
+            "model.mtp_prefix_conditioner.down_proj",
+        ),
+        MODEL_TENSOR.MTP_PREFIX_UP: (
+            "model.mtp_prefix_conditioner.proj",
+        ),
         MODEL_TENSOR.LILICORR_ATTN_IN_PROJ: (
             "model.lilicorr.layers.{bid}.attn.in_proj",
         ),
@@ -3451,6 +3467,44 @@ class TensorNameMap:
 
     # architecture-specific block mappings
     arch_block_mappings_cfg: dict[MODEL_ARCH, dict[MODEL_TENSOR, tuple[str, ...]]] = {
+        MODEL_ARCH.DFLASH: {
+            # DMTP drafts: qwen4exp-style gated-residual hyper-connections with the
+            # draft's own naming (attn_hc / mlp_hc / hc_mixer). The generic names
+            # (attn_hyper_connection / hyper_connection_mixer) stay qwen4exp-only.
+            MODEL_TENSOR.HC_ATTN_NORM: (
+                "model.layers.{bid}.attn_hc.hc_norm",
+            ),
+            MODEL_TENSOR.HC_ATTN_DOWN: (
+                "model.layers.{bid}.attn_hc.input_mix_weight_down",
+            ),
+            MODEL_TENSOR.HC_ATTN_UP: (
+                "model.layers.{bid}.attn_hc.input_mix_weight_up",
+            ),
+            MODEL_TENSOR.HC_ATTN_INJECT: (
+                "model.layers.{bid}.attn_hc.block_inject_weight",
+            ),
+            MODEL_TENSOR.HC_FFN_NORM: (
+                "model.layers.{bid}.mlp_hc.hc_norm",
+            ),
+            MODEL_TENSOR.HC_FFN_DOWN: (
+                "model.layers.{bid}.mlp_hc.input_mix_weight_down",
+            ),
+            MODEL_TENSOR.HC_FFN_UP: (
+                "model.layers.{bid}.mlp_hc.input_mix_weight_up",
+            ),
+            MODEL_TENSOR.HC_FFN_INJECT: (
+                "model.layers.{bid}.mlp_hc.block_inject_weight",
+            ),
+            MODEL_TENSOR.HC_HEAD_NORM: (
+                "model.hc_mixer.hc_norm",
+            ),
+            MODEL_TENSOR.HC_HEAD_DOWN: (
+                "model.hc_mixer.input_mix_weight_down",
+            ),
+            MODEL_TENSOR.HC_HEAD_UP: (
+                "model.hc_mixer.input_mix_weight_up",
+            ),
+        },
         MODEL_ARCH.ZAYA1: {
             MODEL_TENSOR.ATTN_Q:        ("model.layers.{bid}.self_attn.qkv_proj.q_proj",),
             MODEL_TENSOR.ATTN_K:        ("model.layers.{bid}.self_attn.qkv_proj.k_proj",),
