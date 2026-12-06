@@ -505,7 +505,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool tap_layer = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap_layer && !cparams.embeddings_layer_inp_hc_mix) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -525,6 +526,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_tensor * cur = attn_mix.cur;
 
         ggml_build_forward_expand(gf, cur);
+
+        if (tap_layer && cparams.embeddings_layer_inp_hc_mix) {
+            // DMTP post_next_hc_mix: the gated mix output feeding this layer's
+            // attention (i.e. the attention input of layer il, after PLE). Unlike the
+            // raw capture above this is taken AFTER build_ple and build_hc_mix.
+            res->t_layer_inp[il] = attn_mix.cur;
+            cb(res->t_layer_inp[il], "layer_inp_hc_mix", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
@@ -566,6 +576,18 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
     cb(res->t_h_nextn, "h_nextn", -1);
     ggml_build_forward_expand(gf, res->t_h_nextn);
+
+    if (cparams.embeddings_layer_inp_hc_mix && cparams.embeddings_layer_inp[(size_t) hparams.n_layer()]) {
+        // DMTP: capture the final mixer output (the "final norm") for ALL rows,
+        // before the output-row crop, since the draft needs features for every
+        // context token, not only for the rows that produce logits.
+        hc_mix head_all = build_hc_mix(res_hc,
+                model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                nullptr, nullptr, -1);
+        res->t_layer_inp[hparams.n_layer()] = head_all.cur;
+        cb(res->t_layer_inp[hparams.n_layer()], "layer_inp_hc_mix_final", -1);
+        ggml_build_forward_expand(gf, res->t_layer_inp[hparams.n_layer()]);
+    }
 
     if (crop_after_nextn(inp_out_ids)) {
         res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);

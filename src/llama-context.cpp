@@ -213,6 +213,7 @@ llama_context::llama_context(
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
+    cparams.embeddings_layer_inp_hc_mix = getenv("LLAMA_POST_NEXT_HC_MIX") != nullptr;
     cparams.embeddings_nextn_dev     = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
@@ -1450,6 +1451,12 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     if (cparams.embeddings_layer_inp_dev) {
         layer_inp_dev_alloc();
     }
+}
+
+void llama_context::set_embeddings_layer_inp_hc_mix(bool value) {
+    // the capture point changes the graph structure; graph reuse compares the built
+    // graphs (which include the capture nodes), so no explicit cache action is needed
+    cparams.embeddings_layer_inp_hc_mix = value;
 }
 
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
@@ -2845,6 +2852,28 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
         extracted = true;
+
+        // DMTP debug: dump captured target features for offline parity checks
+        static const bool dump_features = getenv("LLAMA_DMTP_DUMP_FEATURES") != nullptr;
+        static uint64_t dump_call = 0;
+        if (dump_features) {
+            // the async copy above may not have completed yet; sync before reading
+            ggml_backend_synchronize(backend);
+            if (il == 0 || !cparams.embeddings_layer_inp[il - 1]) {
+                ++dump_call;
+            }
+            char path[256];
+            snprintf(path, sizeof(path), "/tmp/dmtp_features_c%04llu_L%u_f%.3f.bin",
+                    (unsigned long long) dump_call, il, (float) token_offset);
+            FILE * fp = fopen(path, "wb");
+            if (fp) {
+                fwrite(embd_layer_inp[il].data + dst_offset, 1, nbytes, fp);
+                fclose(fp);
+                fprintf(stderr, "[dmtp-dump] call %llu layer %u rows %zu backend %s -> %s\n",
+                        (unsigned long long) dump_call, il, (size_t)(nbytes / (row_floats * sizeof(float))),
+                        ggml_backend_name(backend), path);
+            }
+        }
     }
     return extracted;
 }
@@ -4789,6 +4818,10 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
+}
+
+void llama_set_embeddings_layer_inp_hc_mix(llama_context * ctx, bool value) {
+    ctx->set_embeddings_layer_inp_hc_mix(value);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
