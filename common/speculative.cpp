@@ -2536,6 +2536,11 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         mtp_params.draft.n_max   = 1;
         mtp_params.draft.n_min   = 0;
         mtp_params.draft.n_top_k = selector_top_k;
+        // the server requests per-token q for rejection sampling at temp > 0; the
+        // greedy MTP impl would null it out and leave the T1 proposal without a
+        // distribution, breaking the q/draft size invariant. With probabilistic
+        // on, greedy callers (result_q == null) behave exactly as before.
+        mtp_params.draft.probabilistic = true;
         mtp_impl = std::make_unique<common_speculative_impl_draft_mtp>(mtp_params, n_seq, selector_top_k);
 
         // target feature taps: translate layers and force the host path, where the
