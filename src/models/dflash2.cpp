@@ -117,9 +117,10 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-// scored_start: block position of the first scored slot. DFlash2 scores 1..n-1 with
-// the anchor token as the first predecessor; DMTP scores 2..n-1 with the pre-known
-// MTP T1 token at slot 1 as the first predecessor.
+// scored_start: block position of the first scored slot, and first_slot: the block
+// position whose token seeds the first scored row's predecessor. Plain DFlash2 uses
+// scored_start 1..n-1 with the anchor token (slot 0) as the predecessor; DMTP scores
+// rows 1..n-1 with the T1 token (slot 1) as the predecessor (successor convention).
 static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, int64_t scored_start, int64_t first_slot = -1) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
@@ -236,9 +237,12 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     if (hparams.dflash_hc_count > 0) {
         // DMTP: qwen4exp-style hyper-connections + attention output gate + MTP T1
-        // residual; the selector scores slots 2..7 with the T1 token as its first
-        // predecessor instead of the anchor pattern.
-        GGML_ASSERT(hparams.dflash_mtp_t1_input_slot > 0 && "DMTP requires a T1 input slot");
+        // residual backbone. With MTP state rows the selector uses the successor
+        // convention (see below); without them (legacy-driver smoke) fall back to
+        // the DFlash2 anchor pattern so the packed lattice keeps its shape.
+        if (hparams.dflash_mtp_t1_residual) {
+            GGML_ASSERT(hparams.dflash_mtp_t1_input_slot > 0 && "DMTP requires a T1 input slot");
+        }
         ggml_tensor * inp_tokens = build_inp_tokens_dmtp();
         ggml_tensor * cur        = build_layers_dmtp(inp_tokens);
 
@@ -250,7 +254,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
         // predecessor; the driver consumes rows 1..6 as the proposals for slots
         // 2..7. Without MTP state rows (legacy-driver smoke) fall back to the
         // DFlash2 anchor pattern so the packed lattice keeps its expected shape.
-        if (ubatch.embd_state) {
+        if (ubatch.embd_state && hparams.dflash_mtp_t1_residual) {
             build_dflash2_selector(*this, model, inp_tokens, 1, 1);
         } else {
             build_dflash2_selector(*this, model, inp_tokens, 1);

@@ -1070,7 +1070,7 @@ class DFlashModel(Qwen3Model):
             # draft through load_hparams_dsv4, which expects DeepSeek-V4 fields.
             self.gguf_writer.add_uint32("dflash.hc_count", int(dflash_config.get("hc_count", 0)))
             self.gguf_writer.add_uint32("dflash.hc_low_rank", int(dflash_config.get("hc_lowrank", 0)))
-            self.gguf_writer.add_bool("dflash.hc_per_layer_combine", True)
+            self.gguf_writer.add_bool("dflash.hc_per_layer_combine", bool(dflash_config.get("hc_per_layer_combine", True)))
             self.gguf_writer.add_bool("dflash.attn_output_gate", bool(dflash_config.get("use_attn_output_gate", False)))
             if (clip := dflash_config.get("clip_mlp_output")) is not None:
                 self.gguf_writer.add_float32("dflash.clip_mlp_output", float(clip))

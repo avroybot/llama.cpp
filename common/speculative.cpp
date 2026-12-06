@@ -2510,9 +2510,14 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         GGML_ASSERT(t1_slot == 1 && known_prefix == 2 && block_size == 8 &&
                 "unsupported DMTP block layout");
         GGML_ASSERT(mask_consecutive && "DMTP requires consecutive mask ids");
+        if (llama_model_meta_val_str(model_dft, "dflash.target_hidden_source", buf, sizeof(buf)) < 0 ||
+                std::strcmp(buf, "post_next_hc_mix") != 0) {
+            throw std::runtime_error("draft-dmtp requires dflash.target_hidden_source = post_next_hc_mix");
+        }
 
-        // build the MTP context from the target model (ctx_other must stay null:
-        // the MTP head has its own KV cache and must replay the accepted prefix)
+        // build the MTP context from the target model; qwen4exp ignores ctx_other
+        // (only GEMMA4_ASSISTANT/EAGLE3/DFLASH honor it), so the MTP context keeps
+        // its own KV cache and replays the accepted prefix
         llama_context_params cp = llama_context_default_params();
         cp.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
         // share the target KV memory like the native MTP driver: qwen4exp's
@@ -2545,6 +2550,12 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
 
         // target feature taps: translate layers and force the host path, where the
         // P2 post_next_hc_mix capture (including the final-norm slot) is available
+        if ((size_t) n_seq * block_size > (size_t) llama_n_ubatch(ctx_dft)) {
+            throw std::runtime_error(string_format(
+                    "draft-dmtp needs one ubatch per block: n_seq %u * block_size %d > n_ubatch %u; reduce --parallel",
+                    n_seq, block_size, (uint32_t) llama_n_ubatch(ctx_dft)));
+        }
+
         feature_layers.assign(target_layer_ids, target_layer_ids + target_layer_ids_n);
         for (auto & id : feature_layers) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) id, false);
@@ -2576,7 +2587,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         // both draft contexts hold KV cells from the previous draft round; the
         // replay of the verified positions needs empty slots (M-RoPE requires X < Y)
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            for (size_t k = 0; k < batch_in.size(); ++k) {
+            for (int32_t k = 0; k < batch_in.size(); ++k) {
                 if (batch_in.tokens[k].seq_id == seq_id) {
                     const llama_pos p0 = batch_in.tokens[k].pos[0];
                     llama_memory_seq_rm(llama_get_memory(ctx_mtp.get()), seq_id, p0, -1);
@@ -2642,7 +2653,6 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         batch.clear();
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<llama_token> t1(n_seq, LLAMA_TOKEN_NULL);
-        std::vector<int32_t> t1_pred(n_seq, 0);
 
         for (const llama_seq_id seq_id : seq_ids) {
             auto & dp = dparams[seq_id];
@@ -2651,16 +2661,6 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             }
 
             t1[seq_id] = mtp_tokens[seq_id].front();
-            const int32_t qi = mtp_q_idx[seq_id];
-            if (qi >= 0 && (size_t) qi < mtp_q_all.size()) {
-                const auto & cand = mtp_q_all[qi];
-                for (size_t k = 0; k < cand.size(); ++k) {
-                    if (cand[k].id == t1[seq_id]) {
-                        t1_pred[seq_id] = (int32_t) k;
-                        break;
-                    }
-                }
-            }
 
             const float * h_mtp = llama_get_embeddings_mtp_norm(ctx_mtp.get());
             GGML_ASSERT(h_mtp && "MTP context produced no normalized hidden");
@@ -2695,7 +2695,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             }
         }
 
-        // the graph scores slots scored_start(=t1_slot+1)..block_size-1
+        // the graph packs the successor-convention lattice (rows 1..block_size-1)
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -2721,7 +2721,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             // for slots 2..7.
             const int32_t scored_start = 1;
             const int32_t n_scored     = block_size - 2;
-            int32_t predecessor = t1_pred[seq_id]; // unused for the first row (n_pred == 1)
+            int32_t predecessor = 0; // unused for the first row: the graph repeats its single predecessor
             result.push_back(t1[seq_id]);
             if (dp.result_q && qi >= 0 && (size_t) qi < mtp_q_all.size()) {
                 dp.result_q->push_back(mtp_q_all[qi]);
@@ -2734,9 +2734,10 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                 int32_t best = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + selector_top_k));
 
+                const float q_temp = dp.result_q ? std::max(dp.temp, 1e-5f) : 1.0f;
                 float sum = 0.0f;
                 for (int32_t k = 0; k < selector_top_k; ++k) {
-                    probs[k] = std::exp((scores[k] - scores[best]) / (dp.result_q ? dp.temp : 1.0f));
+                    probs[k] = std::exp((scores[k] - scores[best]) / q_temp);
                     sum += probs[k];
                 }
                 if (params.p_min > 0.0f && 1.0f/sum < params.p_min) {
@@ -2762,28 +2763,62 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         }
     }
 
+    // checkpoint state: [u8 marker][u32 base_len][base state][mtp state]; the dflash
+    // base only produces a state for hybrid/recurrent targets (its deferred boundary
+    // stash), so both parts must survive a server slot checkpoint round-trip
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        std::vector<uint8_t> base_state;
         std::vector<uint8_t> mtp_state;
-        if (!mtp_impl->get_state(seq_id, mtp_state)) {
+        const bool has_base = common_speculative_impl_draft_dflash2::get_state(seq_id, base_state);
+        const bool has_mtp  = mtp_impl->get_state(seq_id, mtp_state);
+        if (!has_base && !has_mtp) {
             return false;
         }
-        data.resize(mtp_state.size() + 1);
-        data[0] = 1; // format marker
-        std::memcpy(data.data() + 1, mtp_state.data(), mtp_state.size());
+
+        const uint32_t base_len = has_base ? (uint32_t) base_state.size() : 0;
+        data.resize(1 + sizeof(uint32_t) + base_len + mtp_state.size());
+        size_t off = 0;
+        data[off++] = has_base ? 2 : 1;
+        if (has_base) {
+            std::memcpy(data.data() + off, &base_len, sizeof(uint32_t));
+            off += sizeof(uint32_t);
+            std::memcpy(data.data() + off, base_state.data(), base_len);
+            off += base_len;
+        }
+        std::memcpy(data.data() + off, mtp_state.data(), mtp_state.size());
         return true;
     }
 
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
-        if (data.empty() || data[0] != 1) {
+        if (data.empty()) {
             return;
         }
-        mtp_impl->set_state(seq_id, std::vector<uint8_t>(data.begin() + 1, data.end()));
+        const uint8_t marker = data[0];
+        if (marker != 1 && marker != 2) {
+            return;
+        }
+
+        size_t off = 1;
+        std::vector<uint8_t> base_state;
+        if (marker == 2) {
+            if (data.size() < off + sizeof(uint32_t)) {
+                return;
+            }
+            uint32_t base_len = 0;
+            std::memcpy(&base_len, data.data() + off, sizeof(uint32_t));
+            off += sizeof(uint32_t);
+            if (base_len > data.size() - off) {
+                return;
+            }
+            base_state.assign(data.begin() + off, data.begin() + off + base_len);
+            off += base_len;
+        }
+        if (marker == 2) {
+            common_speculative_impl_draft_dflash2::set_state(seq_id, base_state);
+        }
+        mtp_impl->set_state(seq_id, std::vector<uint8_t>(data.begin() + off, data.end()));
     }
 
-private:
-    static bool dp_result_q(const common_speculative_draft_params_vec & dps) {
-        return std::any_of(dps.begin(), dps.end(), [](const auto & dp) { return dp.result_q != nullptr; });
-    }
 };
 
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {

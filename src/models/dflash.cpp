@@ -75,6 +75,16 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
             if (hparams.dflash_mtp_t1_residual && (hparams.dflash_mtp_t1_input_slot == 0 || hparams.dflash_known_prefix_tokens == 0)) {
                 throw std::runtime_error("DMTP draft with mtp_t1_residual requires mtp_t1_input_slot and known_prefix_tokens");
             }
+            if (hparams.dflash_hc_count > 0 && hparams.dflash_hc_low_rank == 0) {
+                throw std::runtime_error("DMTP draft with hc_count requires a positive hc_low_rank");
+            }
+            if (hparams.dflash_mtp_t1_residual) {
+                std::string t1_type;
+                if (ml.get_key(LLM_KV_DFLASH_MTP_T1_RESIDUAL_TYPE, t1_type, false) &&
+                        t1_type != "frozen_t1_lowrank_rmsnorm" && t1_type != "low_rank_linear") {
+                    throw std::runtime_error("unsupported DMTP T1 residual type '" + t1_type + "'");
+                }
+            }
         }
     } else if (has_lilicorr) {
         variant = VARIANT_LILICORR;

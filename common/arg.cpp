@@ -358,9 +358,10 @@ common_models_handler common_models_handler_init(const common_params & params, l
                                            params.speculative.types.end(),
                                            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
 
-    const bool spec_type_draft_dflash2 = std::find(params.speculative.types.begin(),
-                                            params.speculative.types.end(),
-                                            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end();
+    const bool spec_type_draft_dflash2 = std::find_if(params.speculative.types.begin(),
+                                            params.speculative.types.end(), [](common_speculative_type t) {
+        return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DMTP;
+    }) != params.speculative.types.end();
 
     const bool spec_type_draft_lilicorr = std::find(params.speculative.types.begin(),
                                              params.speculative.types.end(),
