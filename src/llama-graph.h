@@ -992,6 +992,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.embeddings_mtp_norm     == other.cparams.embeddings_mtp_norm     &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
@@ -1023,6 +1024,7 @@ public:
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_t_mtp_norm()  const { return t_mtp_norm; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1065,6 +1067,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_mtp_norm    = nullptr; // normalized n_embd-wide MTP hidden (DMTP)
 
     std::vector<ggml_tensor *> t_layer_inp;
 

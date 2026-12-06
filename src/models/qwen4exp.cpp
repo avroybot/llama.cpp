@@ -699,6 +699,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
+    // DMTP: the T1 conditioner consumes this normalized n_embd-wide hidden,
+    // not the hc-wide residual handed to the next MTP step
+    res->t_mtp_norm = ggml_reshape_2d(ctx0, cur, n_embd, cur->ne[1]);
+    ggml_build_forward_expand(gf, res->t_mtp_norm);
+
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;

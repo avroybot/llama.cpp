@@ -36,6 +36,7 @@ struct llama_cparams {
     bool embeddings;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+    bool embeddings_mtp_norm;     // extract the normalized n_embd-wide MTP hidden (DMTP)
     bool causal_attn;
     bool offload_kqv;
     bool flash_attn;

@@ -207,6 +207,7 @@ llama_context::llama_context(
     cparams.embeddings              = params.embeddings;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
+    cparams.embeddings_mtp_norm     = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
 
@@ -1438,6 +1439,14 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
+void llama_context::set_embeddings_mtp_norm(bool value) {
+    if (cparams.embeddings_mtp_norm != value) {
+        // this flag changes the graph shape
+        sched_need_reserve = true;
+    }
+    cparams.embeddings_mtp_norm = value;
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -1996,6 +2005,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     auto * t_logits  = res->get_logits();
     auto * t_embd    = res->get_embd_pooled() ? res->get_embd_pooled() : res->get_embd();
     auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+    auto * t_mtp_norm = cparams.embeddings_mtp_norm ? res->get_t_mtp_norm() : nullptr;
 
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
@@ -2073,6 +2083,14 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         const uint32_t n_embd = hparams.n_embd_out();
         GGML_ASSERT(n_outputs*n_embd <= (int64_t) embd_nextn.size);
         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_outputs*n_embd*sizeof(float));
+    }
+
+    // extract the normalized MTP hidden (n_embd wide) for DMTP's T1 conditioner
+    if (embd_mtp_norm.data && t_mtp_norm && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+        ggml_backend_t backend_m = ggml_backend_sched_get_tensor_backend(sched.get(), t_mtp_norm);
+        GGML_ASSERT(backend_m != nullptr);
+        GGML_ASSERT(n_outputs*(int32_t) hparams.n_embd <= (int64_t) embd_mtp_norm.size);
+        ggml_backend_tensor_get_async(backend_m, t_mtp_norm, embd_mtp_norm.data, 0, n_outputs*hparams.n_embd*sizeof(float));
     }
 
     // TODO: hacky solution
@@ -2445,6 +2463,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+        auto * t_mtp_norm = cparams.embeddings_mtp_norm ? res->get_t_mtp_norm() : nullptr;
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
@@ -2550,6 +2569,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
+            }
+
+            if (embd_mtp_norm.has_data() && t_mtp_norm && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+                ggml_backend_t backend_m = ggml_backend_sched_get_tensor_backend(sched.get(), t_mtp_norm);
+                GGML_ASSERT(backend_m != nullptr);
+                const uint32_t n_embd_mtp = hparams.n_embd;
+                float * mtp_norm_out = embd_mtp_norm.data + offset*n_embd_mtp;
+                GGML_ASSERT((offset + n_rows)*n_embd_mtp <= (int64_t) embd_mtp_norm.size);
+                ggml_backend_tensor_get_async(backend_m, t_mtp_norm, mtp_norm_out, 0, n_rows*n_embd_mtp*sizeof(float));
             }
         }
 
@@ -2672,6 +2700,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_logits     = !cparams.embeddings || graph_has_logits;
     bool has_embd       = cparams.embeddings;
     bool has_embd_nextn = cparams.embeddings_nextn;
+    bool has_mtp_norm   = cparams.embeddings_mtp_norm;
 
     // TODO: hacky enc-dec support
     if (model.arch == LLM_ARCH_T5) {
@@ -2686,6 +2715,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
     embd_nextn.size = has_embd_nextn ? n_embd_out*n_outputs_max  : 0;
+    embd_mtp_norm.size = has_mtp_norm ? n_embd*n_outputs_max : 0;
 
     if (has_embd_nextn && !cparams.embeddings_nextn_masked) {
         // unmasked: nextn row exists for every token in the batch, not just
@@ -2713,7 +2743,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+        (logits.size + embd.size + embd_nextn.size + embd_mtp_norm.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
         (                                                                         backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
@@ -2731,6 +2761,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             logits.data = nullptr;
             embd.data = nullptr;
             embd_nextn.data = nullptr;
+            embd_mtp_norm.data = nullptr;
             for (auto & layer_inp : embd_layer_inp) {
                 layer_inp = {nullptr, 0};
             }
@@ -2764,6 +2795,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
     offset += embd_nextn.size * sizeof(float);
+
+    embd_mtp_norm = has_mtp_norm ? buffer_view<float>{(float *) (base + offset), embd_mtp_norm.size} : buffer_view<float>{nullptr, 0};
+    offset += embd_mtp_norm.size * sizeof(float);
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
@@ -2902,6 +2936,12 @@ void llama_context::output_reorder() {
         if (embd_nextn.size > 0 && cparams.embeddings_nextn_masked) {
             for (uint64_t k = 0; k < n_embd_out; k++) {
                 std::swap(embd_nextn.data[i0*n_embd_out + k], embd_nextn.data[i1*n_embd_out + k]);
+            }
+        }
+
+        if (embd_mtp_norm.size > 0) {
+            for (uint64_t k = 0; k < n_embd; k++) {
+                std::swap(embd_mtp_norm.data[i0*n_embd + k], embd_mtp_norm.data[i1*n_embd + k]);
             }
         }
 
@@ -4800,6 +4840,10 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
     return ctx->get_embeddings_span(span);
 }
 
+void llama_set_embeddings_mtp_norm(llama_context * ctx, bool value) {
+    ctx->set_embeddings_mtp_norm(value);
+}
+
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
 }
@@ -4852,6 +4896,10 @@ float * llama_get_embeddings_nextn(llama_context * ctx) {
     ctx->synchronize();
 
     return ctx->get_embeddings_nextn();
+}
+
+float * llama_get_embeddings_mtp_norm(llama_context * ctx) {
+    return ctx->get_embeddings_mtp_norm();
 }
 
 float * llama_get_embeddings_nextn_ith(llama_context * ctx, int32_t i) {

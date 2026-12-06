@@ -1198,6 +1198,12 @@ extern "C" {
     // Get the nextn embeddings for the ith token, mirroring llama_get_embeddings_ith()
     LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
 
+    // DMTP: expose the normalized (n_embd-wide) MTP hidden produced by a
+    // LLAMA_CONTEXT_TYPE_MTP graph, instead of the hc-wide h_nextn residual.
+    // Output rows follow the masked nextn convention (batch.logits != 0).
+    LLAMA_API void llama_set_embeddings_mtp_norm(struct llama_context * ctx, bool value);
+    LLAMA_API float * llama_get_embeddings_mtp_norm(struct llama_context * ctx);
+
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
