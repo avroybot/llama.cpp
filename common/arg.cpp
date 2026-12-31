@@ -1723,6 +1723,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--phase-buffers"},
+        {"--no-phase-buffers"},
+        "compute buffers per phase: a single-sequence GPU context frees the prompt compute buffers while it generates (default: enabled with --qsa-offload and for the DFlash drafter, disabled otherwise)",
+        [](common_params & params, bool value) {
+            params.phase_bufs = value ? 1 : 0;
+        }
+    ).set_env("LLAMA_ARG_PHASE_BUFFERS"));
+    add_opt(common_arg(
+        {"--qsa-offload"},
+        "Qwen4 native QSA host-RAM KV offload: keep exact Q8_0 KV in pinned Host RAM and only pooled QSA indexer keys + O(1) GPU LRU cache on device",
+        [](common_params & params) {
+            params.qsa_offload.enabled = true;
+        }
+    ).set_env("LLAMA_ARG_QSA_OFFLOAD").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--qsa-idx-type"}, "TYPE",
+        "GPU pooled QSA indexer key type for --qsa-offload: f16, q8_0, or q4_0 (default: f16)",
+        [](common_params & params, const std::string & value) {
+            if (value == "q8_0") {
+                params.qsa_offload.idx_type = GGML_TYPE_Q8_0;
+            } else if (value == "q4_0") {
+                params.qsa_offload.idx_type = GGML_TYPE_Q4_0;
+            } else if (value == "f16") {
+                params.qsa_offload.idx_type = GGML_TYPE_F16;
+            } else {
+                throw std::invalid_argument("invalid --qsa-idx-type (expected f16, q8_0, or q4_0)");
+            }
+        }
+    ).set_env("LLAMA_ARG_QSA_IDX_TYPE").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--qsa-resident-cap"}, "N",
+        string_format("GPU exact Q8_0 LRU resident KV slots per full-attention layer for --qsa-offload (default: %d)", params.qsa_offload.resident_cap),
+        [](common_params & params, int value) {
+            if (value < 2048) {
+                throw std::invalid_argument("invalid --qsa-resident-cap (must be >= 2048)");
+            }
+            params.qsa_offload.resident_cap = value;
+        }
+    ).set_env("LLAMA_ARG_QSA_RESIDENT_CAP").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",
@@ -4248,6 +4288,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_ubatch = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
+    add_opt(common_arg(
+        {"--spec-draft-kv-window"}, "N",
+        string_format("sliding-window KV size for full-attention layers of DMTP/DFlash draft & MTP contexts (-1 = auto 32768 at n_ctx>=131072, 0 = full n_ctx, default: %d)", params.speculative.draft.kv_window),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.kv_window = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_KV_WINDOW"));
     add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",

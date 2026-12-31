@@ -126,9 +126,49 @@ static server_role_type server_role_detect(const common_params & params, server_
     return has_model ? SERVER_ROLE_INSTANCE : SERVER_ROLE_ROUTER;
 }
 
+static bool server_qsa_offload_prepare_params(common_params & params) {
+    if (params.embedding) {
+        SRV_ERR("%s", "--qsa-offload: embeddings are not supported\n");
+        return false;
+    }
+    if (params.n_parallel > 1) {
+        SRV_ERR("--qsa-offload currently supports -np 1 (got %d)\n", params.n_parallel);
+        return false;
+    }
+    params.cache_idle_slots = false;
+    if (params.cache_ram_mib != 0) {
+        params.cache_ram_mib = 0;
+    }
+    if (params.ctx_shift) {
+        SRV_WRN("%s", "--qsa-offload: disabling context shift\n");
+        params.ctx_shift = false;
+    }
+    if (params.n_cache_reuse > 0) {
+        SRV_WRN("%s", "--qsa-offload: disabling cache reuse (--cache-reuse 0)\n");
+        params.n_cache_reuse = 0;
+    }
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+        SRV_WRN("%s", "--qsa-offload: enabling flash attention\n");
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
+    if (params.cache_type_k != GGML_TYPE_Q8_0 || params.cache_type_v != GGML_TYPE_Q8_0) {
+        SRV_WRN("--qsa-offload: setting K/V type to q8_0 (was %s/%s)\n", ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v));
+        params.cache_type_k = GGML_TYPE_Q8_0;
+        params.cache_type_v = GGML_TYPE_Q8_0;
+    }
+    if (params.speculative.draft.n_max > 15) {
+        SRV_WRN("--qsa-offload: capping --spec-draft-n-max to 15 (was %d)\n", params.speculative.draft.n_max);
+        params.speculative.draft.n_max = 15;
+    }
+    return true;
+}
+
 // adjust the params for the role; returns false on a configuration error
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
     if (role_type != SERVER_ROLE_ROUTER) {
+        if (params.qsa_offload.enabled && !server_qsa_offload_prepare_params(params)) {
+            return false;
+        }
         // validate batch size for embeddings
         // embeddings require all tokens to be processed in a single ubatch
         // see https://github.com/ggml-org/llama.cpp/issues/12836

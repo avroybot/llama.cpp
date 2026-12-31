@@ -17,6 +17,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-qsa.h"
 #include "llama-memory-recurrent.h"
 
 #include "llama.h"
@@ -3497,7 +3498,26 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
-                    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                    if (params.qsa_offload && arch == LLM_ARCH_QWEN4EXP && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+                        res = new llama_memory_hybrid_qsa(
+                            /* model             */ *this,
+                            /* no_alloc          */ params.no_alloc,
+                            /* attn_type_k       */ params.type_k,
+                            /* attn_type_v       */ params.type_v,
+                            /* attn_v_trans      */ !cparams.flash_attn,
+                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* recurrent_type_r  */ GGML_TYPE_F32,
+                            /* recurrent_type_s  */ GGML_TYPE_F32,
+                            /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                            /* n_seq_max         */ cparams.n_seq_max,
+                            /* n_rs_seq          */ cparams.n_rs_seq,
+                            /* rs_replay         */ cparams.rs_replay,
+                            /* offload           */ cparams.offload_kqv,
+                            /* n_ubatch          */ cparams.n_ubatch,
+                            /* idx_type          */ params.qsa_idx_type,
+                            /* resident_cap      */ params.qsa_resident_cap,
+                            /* filter_recr       */ std::move(filter_recr));
+                    } else if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
                             /* model             */ *this,
@@ -3518,6 +3538,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        uint32_t       attn_kv_size  = cparams.n_ctx_seq;
+                        uint32_t       attn_n_swa    = hparams.n_swa;
+                        llama_swa_type attn_swa_type = hparams.swa_type;
+                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                                !params.swa_full && params.swa_window > 0 && params.swa_window < cparams.n_ctx_seq) {
+                            attn_n_swa    = params.swa_window;
+                            attn_swa_type = LLAMA_SWA_TYPE_STANDARD;
+                            attn_kv_size  = GGML_PAD(std::min(cparams.n_ctx_seq,
+                                    attn_n_swa*(cparams.kv_unified ? cparams.n_seq_max : 1) + cparams.n_ubatch), 256);
+                            // Dense FlashAttention over the bounded SWA window removes the QSA indexer
+                            // cache and kpool scratch buffers while attending exactly over the recent window.
+                            filter_idx = nullptr;
+                            LLAMA_LOG_INFO("%s: bounding Qwen4 MTP KV cache to SWA window %u (%u cells, dense FA)\n",
+                                    __func__, attn_n_swa, attn_kv_size);
+                        }
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3525,9 +3560,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
-                            /* attn_n_swa        */ hparams.n_swa,
-                            /* attn_swa_type     */ hparams.swa_type,
+                            /* attn_kv_size      */ attn_kv_size,
+                            /* attn_n_swa        */ attn_n_swa,
+                            /* attn_swa_type     */ attn_swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
                             /* recurrent_type_v  */ GGML_TYPE_F32,
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
@@ -3633,10 +3668,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     nullptr,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    params.swa_window);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
+
+                        uint32_t       kv_size_eff  = cparams.n_ctx_seq;
+                        uint32_t       n_swa_eff    = hparams.n_swa;
+                        llama_swa_type swa_type_eff = hparams.swa_type;
+                        if (!params.swa_full && params.swa_window > 0 && params.swa_window < cparams.n_ctx_seq) {
+                            n_swa_eff    = params.swa_window;
+                            swa_type_eff = LLAMA_SWA_TYPE_STANDARD;
+                            kv_size_eff  = GGML_PAD(std::min(cparams.n_ctx_seq,
+                                    n_swa_eff*(cparams.kv_unified ? cparams.n_seq_max : 1) + cparams.n_ubatch), 256);
+                        }
 
                         res = new llama_kv_cache(
                                 *this,
@@ -3647,10 +3693,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 !cparams.flash_attn,
                                 cparams.offload_kqv,
                                 cparams.kv_unified,
-                                cparams.n_ctx_seq,
+                                kv_size_eff,
                                 cparams.n_seq_max,
-                                hparams.n_swa,
-                                hparams.swa_type,
+                                n_swa_eff,
+                                swa_type_eff,
                                 nullptr,
                                 filter,
                                 nullptr,

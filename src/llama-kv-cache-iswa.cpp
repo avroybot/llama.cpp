@@ -26,9 +26,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) :
+    const  layer_share_cb & share,
+                 uint32_t   base_n_swa) :
     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
+            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, base_n_swa) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -47,7 +48,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share,
+                 uint32_t   base_n_swa) : unified(unified) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -66,7 +68,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         return  model.hparams.is_swa(il);
     };
 
-    const uint32_t size_base = kv_size;
+    const bool use_base_swa = !swa_full && base_n_swa > 0 && base_n_swa < kv_size && base_n_swa >= hparams.n_swa;
+    const uint32_t size_base = use_base_swa
+        ? GGML_PAD(std::min(kv_size, base_n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256)
+        : kv_size;
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
@@ -80,7 +85,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         size_swa = size_base;
     }
 
-    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+    if (use_base_swa) {
+        LLAMA_LOG_INFO("%s: creating bounded-SWA base KV cache, size = %u cells (window = %u)\n", __func__, size_base, base_n_swa);
+    } else {
+        LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+    }
 
     llama_memory_t mem_other_base = nullptr;
     if (mem_other) {
@@ -95,7 +104,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+            use_base_swa ? base_n_swa : 0u,
+            use_base_swa ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE,
+            mem_other_base, filter_base, reuse, share);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 

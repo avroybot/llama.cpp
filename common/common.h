@@ -363,11 +363,16 @@ struct common_params_speculative_draft {
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
 
+    // sliding-window cap for full-attention KV layers of DMTP/DFlash draft & MTP contexts:
+    // -1 = auto (32768 when n_ctx >= 131072, full n_ctx otherwise), 0 = disabled (full n_ctx), > 0 = explicit window
+    int32_t kv_window = -1;
+
     // top_k of the draft sampler (0 - use the sampler default); DMTP needs the selector's top_k for T1
     int32_t n_top_k = 0;
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -605,6 +610,8 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    int32_t phase_bufs     = -1;    // compute buffers per phase (llama_context_params::phase_bufs), -1 = auto: on with --qsa-offload and for a DFlash drafter, off otherwise
+    uint32_t n_rs_seq_override = 0; // recurrent-state snapshots per sequence (llama_context_params::n_rs_seq), 0 = whatever the speculative settings need
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -621,6 +628,13 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+
+    // Qwen4 native QSA host-RAM KV offload: GPU holds only pooled indexer keys + O(1) exact Q8_0 LRU cache, full Q8_0 KV in pinned Host RAM
+    struct {
+        bool      enabled      = false;
+        ggml_type idx_type     = GGML_TYPE_F16; // pooled indexer key type on GPU: f16, q8_0, or q4_0
+        int32_t   resident_cap = 8192;          // evictable exact Q8_0 KV slots per full-attention layer (rounded to multiple of 256)
+    } qsa_offload;
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded

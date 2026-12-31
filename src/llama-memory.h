@@ -29,6 +29,14 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // optional sliding-window cap for full-attention KV layers (0 = model default)
+    uint32_t swa_window = 0;
+
+    // Qwen4 native QSA host-RAM KV offload with O(1) GPU LRU working set
+    bool      qsa_offload      = false;
+    ggml_type qsa_idx_type     = GGML_TYPE_F16;
+    uint32_t  qsa_resident_cap = 8192;
 };
 
 // the tensor contexts and backend buffers of a memory instance

@@ -657,6 +657,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     llama_sampler_apply(chain, &cur_p);
 
+    if (cur_p.size == 0 || cur_p.selected < 0 || (size_t) cur_p.selected >= cur_p.size) {
+        return LLAMA_TOKEN_NULL;
+    }
+
     id = cur_p.data[cur_p.selected].id;
 
     if (grammar_first || !grammar_should_apply(gsmpl)) {

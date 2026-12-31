@@ -3147,6 +3147,8 @@ struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
+    // native QSA host-RAM offload inputs, see llama_memory_hybrid_qsa
+    class llm_graph_input_qsa_offload;
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3185,9 +3187,36 @@ struct llama_model_qwen4exp : public llama_model_base {
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
+       llm_graph_input_qsa_offload * inp_qsa,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int   il);
+
+        llm_graph_input_qsa_offload * build_inp_qsa_offload() const;
+        ggml_tensor * build_qsa_offload_idx_update(
+                llm_graph_input_qsa_offload * inp_qsa,
+                ggml_tensor *                 cur,
+                int                           il);
+        ggml_tensor * build_attn_qsa_offload_prefill(
+                llm_graph_input_qsa_offload * inp_qsa,
+                ggml_tensor *                 cur_in,
+                ggml_tensor *                 q_cur,
+                ggml_tensor *                 k_cur,
+                ggml_tensor *                 v_cur,
+                ggml_tensor *                 k_raw,
+                ggml_tensor *                 inp_pos,
+                float                         kq_scale,
+                int                           il);
+        ggml_tensor * build_attn_qsa_offload_decode(
+                llm_graph_input_qsa_offload * inp_qsa,
+                ggml_tensor *                 cur_in,
+                ggml_tensor *                 q_cur,
+                ggml_tensor *                 k_cur,
+                ggml_tensor *                 v_cur,
+                ggml_tensor *                 k_raw,
+                ggml_tensor *                 inp_pos,
+                float                         kq_scale,
+                int                           il);
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -3239,7 +3268,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         ggml_tensor * build_inp_ple(
-  const llama_memory_hybrid_idx_context * mctx_hyb);
+  const llama_memory_hybrid_context * mctx_hyb);
 
         ggml_tensor * build_ple(
              llm_graph_input_rs * inp,

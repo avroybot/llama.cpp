@@ -801,6 +801,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else {
+                // For small dense decode/speculative batches (e.g. DFlash/DMTP draft 32K SWA) on long
+                // quantized KV caches, MMA_F16 allocates a large F16 copy, whereas the compiled vec
+                // kernel reads quantized K/V in place with zero dequant VRAM.
+                // Keep MMA_F16 enabled for small QSA working sets (< 16384) and sparse n_kv_max > 0.
+                const bool vec_compiled = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+                const bool mask_contig  = !mask || mask->nb[1] == (size_t) K->ne[1] * sizeof(half);
+                const bool is_sparse    = ggml_get_op_params_i32(dst, 4) > 0;
+                if (vec_compiled && mask_contig && !is_sparse && Q->ne[1] <= 16 && K->ne[1] >= 16384 &&
+                        K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32) {
+                    return BEST_FATTN_KERNEL_VEC;
+                }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;

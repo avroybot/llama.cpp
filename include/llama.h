@@ -406,8 +406,11 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
-        size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
-        float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        size_t         moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        float          moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        uint32_t       swa_window;          // optional sliding-window cap for full-attention KV layers (0 = model default) [EXPERIMENTAL]
+        uint32_t       qsa_resident_cap;    // QSA host-offload GPU resident KV slots per layer (0 = default 8192) [EXPERIMENTAL]
+        enum ggml_type qsa_idx_type;        // QSA host-offload GPU pooled indexer key type (default: F16) [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -426,6 +429,9 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool phase_bufs;  // compute buffers per phase: a single-sequence context holds only the buffers of small ubatches while it generates, default: false (--qsa-offload and the DFlash drafter of common turn it on) [EXPERIMENTAL]
+        bool rs_replay;   // recurrent rollback by replay of the kept inputs instead of n_rs_seq snapshots, env LLAMA_RS_REPLAY overrides [EXPERIMENTAL]
+        bool qsa_offload; // Qwen4 native QSA host-RAM KV offload with O(1) GPU LRU cache [EXPERIMENTAL]
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

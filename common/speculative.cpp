@@ -2342,8 +2342,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                 }
 
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                // a row without candidates or an id outside the vocabulary means the draft logits are not usable
+                const int32_t n_vocab_dft = (int32_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+                const llama_token id = (cur_p->size == 0)
+                    ? LLAMA_TOKEN_NULL
+                    : (dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id);
+                SPC_DBG(" - seq_id %d, step %d: candidates %d, sampled %d, top %d\n",
+                        seq_id, i, (int) cur_p->size, id_sampled, cur_p->size > 0 ? cur_p->data[0].id : -1);
+                if (cur_p->size == 0 || id < 0 || id >= n_vocab_dft) {
+                    SPC_ERR(" - seq_id %d, step %d: bad draft token %d (candidates %d, sampled %d), stopping the draft\n",
+                            seq_id, i, id, (int) cur_p->size, id_sampled);
+                    drafting[seq_id] = false;
+                    n_drafting--;
+                    continue;
+                }
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
@@ -2485,8 +2497,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
 
     std::vector<float> block_state;    // [n_seq, block_size, n_embd_dec]
     std::vector<llama_tokens> mtp_tokens;
-    std::vector<std::vector<llama_token_data>> mtp_q_all; // one top-k distribution per drafted T1, in seq order
-    std::vector<int32_t> mtp_q_idx;
+    std::vector<std::vector<std::vector<llama_token_data>>> mtp_q_per_seq; // per-seq top-k distribution for drafted T1
     std::vector<common_speculative_draft_params> mtp_dparams;
 
     common_speculative_impl_draft_dmtp(const common_params_speculative & params, uint32_t n_seq)
@@ -2519,14 +2530,36 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         // (only GEMMA4_ASSISTANT/EAGLE3/DFLASH honor it), so the MTP context keeps
         // its own KV cache and replays the accepted prefix
         llama_context_params cp = llama_context_default_params();
-        cp.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
+        cp.ctx_type              = LLAMA_CONTEXT_TYPE_MTP;
         // share the target KV memory like the native MTP driver: qwen4exp's
         // M-RoPE cache rejects replaying the prefix at the same position
-        cp.ctx_other  = ctx_tgt;
-        cp.n_ctx      = llama_n_ctx(ctx_tgt);
-        cp.n_batch    = llama_n_batch(ctx_tgt);
-        cp.n_ubatch   = llama_n_ubatch(ctx_tgt);
-        cp.n_seq_max  = llama_n_seq_max(ctx_tgt);
+        cp.ctx_other             = ctx_tgt;
+        cp.n_ctx                 = llama_n_ctx(ctx_tgt);
+        cp.n_batch               = llama_n_batch(ctx_tgt);
+        cp.n_seq_max             = llama_n_seq_max(ctx_tgt);
+        // MTP only computes logits on 1 token per sequence during draft() (process() sets output=false),
+        // so capping n_outputs_max avoids reserving ~1 GiB of unused logits/top_k scratch buffers
+        cp.n_outputs_max         = std::max<uint32_t>(1, cp.n_seq_max);
+        cp.n_outputs_max_per_seq = 1;
+        cp.type_k                = params.draft.cache_type_k;
+        cp.type_v                = params.draft.cache_type_v;
+        cp.flash_attn_type       = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        {
+            const uint32_t win = params.draft.kv_window == 0 ? 0u
+                : (params.draft.kv_window > 0 ? (uint32_t) params.draft.kv_window
+                                              : (cp.n_ctx >= 131072 ? 32768u : 0u));
+            if (win > 0 && win < cp.n_ctx) {
+                cp.swa_window = win;
+                cp.swa_full   = false;
+            }
+        }
+        // at long contexts, keep MTP prefill ubatch compact so QSA indexer_sel [n_kv, n_ubatch]
+        // stays small and quantized KV flash-attention stays on the in-place vec path (avoiding
+        // a ~1 GiB full-cache F16 dequant scratch buffer at 512K ctx)
+        cp.n_ubatch = params.draft.n_ubatch > 0
+            ? (uint32_t) params.draft.n_ubatch
+            : (cp.n_ctx >= 131072 ? std::min<uint32_t>(llama_n_ubatch(ctx_tgt), std::max<uint32_t>(16u, cp.n_seq_max))
+                                  : llama_n_ubatch(ctx_tgt));
 
         ctx_mtp.reset(llama_init_from_model(const_cast<llama_model *>(llama_get_model(ctx_tgt)), cp));
         if (!ctx_mtp) {
@@ -2571,7 +2604,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
 
         block_state.assign((size_t) n_seq * block_size * n_embd_dec, 0.0f);
         mtp_tokens.resize(n_seq);
-        mtp_q_idx.assign(n_seq, -1);
+        mtp_q_per_seq.resize(n_seq);
         mtp_dparams.assign(n_seq, common_speculative_draft_params{});
 
         SPC_INF("%s: DMTP T1 slot=%d, known_prefix=%d, mask=%d, target taps=%d, MTP top_k=%d\n",
@@ -2613,22 +2646,23 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         auto & ctx_dft = params.ctx_dft;
 
         // step 1: one MTP step per sequence, top-k candidates from the target MTP head
-        common_speculative_draft_params_vec mtp_dps;
-        mtp_dps.reserve(n_seq);
+        // keep mtp_dparams sized to n_seq and indexed by seq_id, because mtp_impl->draft()
+        // iterates seq_id = 0 .. n_seq - 1 directly on the vector
         std::vector<int32_t> seq_ids;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & mdp = mtp_dparams[seq_id];
+            mdp = common_speculative_draft_params{};
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
-            auto & mdp = mtp_dparams[seq_id];
             mdp.drafting  = true;
             mdp.n_max     = 1;
             mdp.pos0      = dp.pos0;
             mdp.id_last   = dp.id_last;
             mdp.prompt    = dp.prompt;
             mdp.result    = &mtp_tokens[seq_id];
-            mdp.result_q  = dp.result_q ? &mtp_q_all : nullptr;
+            mdp.result_q  = dp.result_q ? &mtp_q_per_seq[seq_id] : nullptr;
             mdp.temp      = dp.temp;
             mdp.seed      = dp.seed;
             // the previous MTP draft/replay left cells past pos0; the MTP step
@@ -2636,18 +2670,13 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             llama_memory_seq_rm(llama_get_memory(ctx_mtp.get()), seq_id, dp.pos0, -1);
 
             mtp_tokens[seq_id].clear();
-            mtp_q_all.clear();
+            mtp_q_per_seq[seq_id].clear();
             seq_ids.push_back(seq_id);
-            mtp_dps.push_back(mdp);
         }
-        if (mtp_dps.empty()) {
+        if (seq_ids.empty()) {
             return;
         }
-        mtp_impl->draft(mtp_dps);
-
-        for (size_t i = 0; i < seq_ids.size(); ++i) {
-            mtp_q_idx[seq_ids[i]] = (int32_t) i;
-        }
+        mtp_impl->draft(mtp_dparams);
 
         // step 2: [A, T1, MASK+1 ... MASK+6] with the normalized MTP hidden on the T1 row
         batch.clear();
@@ -2707,24 +2736,31 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         const float * lattice = llama_get_embeddings_nextn(ctx_dft);
         GGML_ASSERT(lattice && "DMTP selector produced no lattice");
 
+        const int32_t n_vocab_tgt = (int32_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(params.ctx_tgt)));
+
         for (const llama_seq_id seq_id : seq_ids) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
             }
             auto & dp = dparams[seq_id];
             auto & result = *dp.result;
-            const int32_t qi = mtp_q_idx[seq_id];
+
+            // respect params.n_max / dp.n_max so target verify batches never exceed cparams.n_outputs_max
+            const int32_t max_draft = std::max(0, dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max);
+            if (max_draft == 0) {
+                continue;
+            }
 
             // lattice row 0 is the placeholder. DMTP successor convention (matches the
             // checkpoint's scored_query_slots [1..6]): row i holds the prediction of
             // hidden slot i for the token at slot i+1, so rows 1..6 are the proposals
             // for slots 2..7.
             const int32_t scored_start = 1;
-            const int32_t n_scored     = block_size - 2;
+            const int32_t n_scored     = std::min(block_size - 2, max_draft - 1);
             int32_t predecessor = 0; // unused for the first row: the graph repeats its single predecessor
             result.push_back(t1[seq_id]);
-            if (dp.result_q && qi >= 0 && (size_t) qi < mtp_q_all.size()) {
-                dp.result_q->push_back(mtp_q_all[qi]);
+            if (dp.result_q && !mtp_q_per_seq[seq_id].empty()) {
+                dp.result_q->push_back(mtp_q_per_seq[seq_id].front());
             }
             std::vector<float> probs(selector_top_k);
             for (int32_t i = scored_start; i < scored_start + n_scored; ++i) {
@@ -2734,11 +2770,19 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                 int32_t best = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + selector_top_k));
 
+                const llama_token tok_best = (llama_token) row[best];
+                if (!std::isfinite(scores[best]) || tok_best < 0 || tok_best >= n_vocab_tgt) {
+                    break;
+                }
+
                 const float q_temp = dp.result_q ? std::max(dp.temp, 1e-5f) : 1.0f;
                 float sum = 0.0f;
                 for (int32_t k = 0; k < selector_top_k; ++k) {
                     probs[k] = std::exp((scores[k] - scores[best]) / q_temp);
                     sum += probs[k];
+                }
+                if (!(sum > 0.0f) || !std::isfinite(sum)) {
+                    break;
                 }
                 if (params.p_min > 0.0f && 1.0f/sum < params.p_min) {
                     break;
@@ -2751,7 +2795,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                     }
                 }
                 predecessor = best;
-                result.push_back((llama_token) row[best]);
+                result.push_back(tok_best);
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -3572,8 +3616,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_ubatch = params_spec.n_ubatch;
     }
 
-    // the MoE cache is only used by the target context
-    result.moe_cache_size = 0;
+    // the MoE cache and QSA host-RAM offload are only used by the target context
+    result.moe_cache_size      = 0;
+    result.qsa_offload.enabled = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
@@ -3584,6 +3629,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DMTP    ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
     if (has_block_draft) {
@@ -3645,6 +3691,42 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        // At long contexts (>= 128K), compact the DFlash/DMTP draft ubatch when the user did not
+        // override -ubd: draft token batches only run n_seq * block_size tokens, and prefill
+        // injection already chunks by n_ubatch without attention, so inheriting n_ubatch=512
+        // wastes >1 GiB on an unused [n_ctx, 512] attention mask and logits scratch buffer.
+        {
+            char arch[64] = {};
+            const bool is_dflash =
+                llama_model_meta_val_str(model_dft, "general.architecture", arch, sizeof(arch)) >= 0 &&
+                std::strcmp(arch, "dflash") == 0;
+            if (is_dflash) {
+                const uint32_t win = params.speculative.draft.kv_window == 0 ? 0u
+                    : (params.speculative.draft.kv_window > 0 ? (uint32_t) params.speculative.draft.kv_window
+                                                              : (cparams.n_ctx >= 131072 ? 32768u : 0u));
+                if (win > 0 && win < cparams.n_ctx) {
+                    cparams.swa_window = win;
+                    cparams.swa_full   = false;
+                }
+                if (params.speculative.draft.n_ubatch == 0 && cparams.n_ctx >= 131072) {
+                    uint32_t block_size = 16;
+                    char bs_buf[32] = {};
+                    if (llama_model_meta_val_str(model_dft, "dflash.block_size", bs_buf, sizeof(bs_buf)) >= 0) {
+                        const int bs = std::atoi(bs_buf);
+                        if (bs > 0) {
+                            block_size = (uint32_t) bs;
+                        }
+                    }
+                    const uint32_t min_ub = std::max<uint32_t>(64u, cparams.n_seq_max * block_size);
+                    if (cparams.n_ubatch > min_ub) {
+                        LOG_INF("%s: capping DFlash draft n_ubatch %u -> %u at n_ctx=%u to save compute VRAM\n",
+                                __func__, cparams.n_ubatch, min_ub, cparams.n_ctx);
+                        cparams.n_ubatch = min_ub;
+                    }
+                }
+            }
+        }
+
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
@@ -3656,6 +3738,14 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+
+        const uint32_t win = params.speculative.draft.kv_window == 0 ? 0u
+            : (params.speculative.draft.kv_window > 0 ? (uint32_t) params.speculative.draft.kv_window
+                                                      : (cparams.n_ctx >= 131072 ? 32768u : 0u));
+        if (win > 0 && win < cparams.n_ctx) {
+            cparams.swa_window = win;
+            cparams.swa_full   = false;
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {
